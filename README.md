@@ -21,6 +21,11 @@ hackathon links. To create real Google Meet spaces, set
 `GOOGLE_MEET_MODE=google` and provide a Google Workspace OAuth token in
 `GOOGLE_MEET_ACCESS_TOKEN`.
 
+For a reliable live demo without OAuth, create a real Meet room and set
+`GOOGLE_MEET_MODE=static` with its full URL in `GOOGLE_MEET_STATIC_URL`. All
+published periods will use that working room. Use **Sync links** after changing
+the environment variables to replace links in an existing publication.
+
 Email previews remain simulated until SMTP is configured. Set
 `ENABLE_ONLINE_REMINDERS=1` with the `SMTP_*` values to run the guarded
 background dispatcher. It checks every 30 seconds, sends at the school's

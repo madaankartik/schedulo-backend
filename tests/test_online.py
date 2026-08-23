@@ -73,6 +73,21 @@ def test_republishing_reuses_existing_meeting_space() -> None:
     assert second["version"] == 2
 
 
+def test_static_mode_uses_a_real_meet_url(monkeypatch) -> None:
+    meet_url = "https://meet.google.com/abc-defg-hij"
+    monkeypatch.setenv("GOOGLE_MEET_MODE", "static")
+    monkeypatch.setenv("GOOGLE_MEET_STATIC_URL", meet_url)
+    school = online_school()
+
+    publication = publish_online_timetable(school)
+    link = next(iter(publication["links"].values()))
+
+    assert link["meetingUrl"] == meet_url
+    assert link["provider"] == "google-meet"
+    assert link["simulated"] is False
+    assert publication["simulated"] is False
+
+
 def test_reminder_jobs_target_only_the_scheduled_class() -> None:
     school = online_school()
     publish_online_timetable(school)

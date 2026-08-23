@@ -45,6 +45,17 @@ def _demo_meet_url(school_id: int, key: str) -> str:
 
 def create_meeting_space(school_id: int, key: str) -> dict:
     mode = os.getenv("GOOGLE_MEET_MODE", "demo").strip().lower()
+    static_url = os.getenv("GOOGLE_MEET_STATIC_URL", "").strip()
+    if (
+        mode == "static"
+        and static_url.startswith("https://meet.google.com/")
+    ):
+        return {
+            "meetingUrl": static_url,
+            "providerId": f"static:{hashlib.sha1(static_url.encode()).hexdigest()[:14]}",
+            "provider": "google-meet",
+            "simulated": False,
+        }
     access_token = os.getenv("GOOGLE_MEET_ACCESS_TOKEN", "").strip()
     if mode == "google" and access_token:
         try:
