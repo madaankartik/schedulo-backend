@@ -14,7 +14,25 @@ python run.py
 
 Health check: `http://localhost:8000/health`
 
-## Planned modules
+## Online delivery
+
+The default `GOOGLE_MEET_MODE=demo` produces deterministic, clearly labelled
+hackathon links. To create real Google Meet spaces, set
+`GOOGLE_MEET_MODE=google` and provide a Google Workspace OAuth token in
+`GOOGLE_MEET_ACCESS_TOKEN`.
+
+Email previews remain simulated until SMTP is configured. Set
+`ENABLE_ONLINE_REMINDERS=1` with the `SMTP_*` values to run the guarded
+background dispatcher. It checks every 30 seconds, sends at the school's
+configured lead time, and records each class/date to prevent duplicate emails.
+
+Run the test suite with:
+
+```bash
+pytest -q
+```
+
+## Modules
 
 - `app/api/` — HTTP routes
 - `app/models/` — database models

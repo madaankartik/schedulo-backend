@@ -5,10 +5,13 @@ from app.schemas.setup import (
     AbsencePreview,
     AbsenceTeacher,
     LoginRequest,
+    OnlinePublishRequest,
     OrganizationCreate,
+    ReminderDispatchRequest,
     SchoolCreate,
-    SignupRequest,
     SchoolUpdate,
+    SignupRequest,
+    StudentLoginRequest,
 )
 
 __all__ = [
@@ -16,8 +19,11 @@ __all__ = [
     "AbsencePreview",
     "AbsenceTeacher",
     "LoginRequest",
+    "OnlinePublishRequest",
     "OrganizationCreate",
+    "ReminderDispatchRequest",
     "SchoolCreate",
-    "SignupRequest",
     "SchoolUpdate",
+    "SignupRequest",
+    "StudentLoginRequest",
 ]

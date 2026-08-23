@@ -1,15 +1,43 @@
+import asyncio
 import os
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes import router
-from app.db import Base, engine
+from app.db import Base, SessionLocal, engine
+from app.models import School
+from app.services.online import dispatch_due_reminders
+
+
+async def reminder_worker() -> None:
+    while True:
+        if os.getenv("ENABLE_ONLINE_REMINDERS", "0") == "1":
+            with SessionLocal() as db:
+                for school in db.query(School).all():
+                    dispatch_due_reminders(school)
+                db.commit()
+        await asyncio.sleep(30)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    worker = asyncio.create_task(reminder_worker())
+    try:
+        yield
+    finally:
+        worker.cancel()
+        try:
+            await worker
+        except asyncio.CancelledError:
+            pass
 
 app = FastAPI(
     title="Schedulo API",
     version="0.1.0",
     description="Scheduling configuration and timetable generation API.",
+    lifespan=lifespan,
 )
 
 app.add_middleware(

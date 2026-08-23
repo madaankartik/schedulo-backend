@@ -1,5 +1,6 @@
 import os
-from datetime import date as date_cls
+import secrets
+from datetime import date as date_cls, datetime
 from urllib.parse import urlencode
 
 import httpx
@@ -7,10 +8,35 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import RedirectResponse
 from sqlalchemy.orm import Session
 
-from app.auth import create_access_token, current_user, hash_password, verify_password
+from app.auth import (
+    create_access_token,
+    create_role_token,
+    current_claims,
+    current_user,
+    hash_password,
+    verify_password,
+)
 from app.db import get_db
 from app.models import Absence, Organization, School, User
-from app.schemas import AbsenceCreate, AbsencePreview, LoginRequest, OrganizationCreate, SchoolCreate, SignupRequest, SchoolUpdate
+from app.schemas import (
+    AbsenceCreate,
+    AbsencePreview,
+    LoginRequest,
+    OnlinePublishRequest,
+    OrganizationCreate,
+    ReminderDispatchRequest,
+    SchoolCreate,
+    SchoolUpdate,
+    SignupRequest,
+    StudentLoginRequest,
+)
+from app.services.online import (
+    build_reminder_jobs,
+    default_period_times,
+    dispatch_reminder,
+    enrich_entries,
+    publish_online_timetable,
+)
 from app.solver.scheduler import generate_timetable, move_timetable_entry, validate_timetable_entries
 
 router = APIRouter(prefix="/api/v1")
@@ -41,12 +67,99 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)):
     return _user_response(user, create_access_token(user.id))
 
 
+@router.post("/auth/student-login")
+def student_login(payload: StudentLoginRequest, db: Session = Depends(get_db)):
+    email = payload.email.strip().lower()
+    for school in db.query(School).all():
+        setup = school.setup or {}
+        domain = (setup.get("onlineSettings") or {}).get("schoolEmailDomain", "").strip().lower()
+        if domain and not email.endswith(f"@{domain.lstrip('@')}"):
+            continue
+        for student in setup.get("students") or []:
+            if (student.get("email") or "").strip().lower() != email:
+                continue
+            if not secrets.compare_digest(payload.access_code, str(student.get("accessCode") or "")):
+                raise HTTPException(status_code=401, detail="Invalid school email or access code")
+            student_id = str(student.get("id") or email)
+            token = create_role_token(
+                f"student:{school.id}:{student_id}",
+                "student",
+                school_id=school.id,
+                profile_id=student_id,
+            )
+            return {
+                "access_token": token,
+                "token_type": "bearer",
+                "role": "student",
+                "student": {
+                    "id": student_id,
+                    "name": student.get("name", "Student"),
+                    "email": email,
+                    "className": student.get("className", ""),
+                },
+            }
+    if email == "riya@schedulo.school" and secrets.compare_digest(
+        payload.access_code, "2468"
+    ):
+        school = next(
+            (
+                item
+                for item in reversed(db.query(School).order_by(School.id.asc()).all())
+                if (item.setup or {}).get("deliveryMode") == "online"
+                and item.timetable
+            ),
+            None,
+        )
+        if school:
+            student = _ensure_demo_student(school)
+            db.commit()
+            token = create_role_token(
+                f"student:{school.id}:{student['id']}",
+                "student",
+                school_id=school.id,
+                profile_id=student["id"],
+            )
+            return {
+                "access_token": token,
+                "token_type": "bearer",
+                "role": "student",
+                "student": {
+                    "id": student["id"],
+                    "name": student["name"],
+                    "email": student["email"],
+                    "className": student["className"],
+                },
+            }
+    raise HTTPException(status_code=401, detail="Invalid school email or access code")
+
+
 @router.get("/auth/me")
 def me(user_id: str = Depends(current_user), db: Session = Depends(get_db)):
     user = db.get(User, int(user_id))
     if not user:
         raise HTTPException(status_code=401, detail="User not found")
     return {"id": user.id, "email": user.email, "full_name": user.full_name}
+
+
+@router.get("/student/me")
+def student_me(claims: dict = Depends(current_claims), db: Session = Depends(get_db)):
+    if claims.get("role") != "student":
+        raise HTTPException(status_code=403, detail="Student access required")
+    school = db.get(School, int(claims.get("school_id") or 0))
+    if not school:
+        raise HTTPException(status_code=404, detail="School not found")
+    student_id = str(claims.get("profile_id") or "")
+    student = next(
+        (
+            item
+            for item in (school.setup or {}).get("students", [])
+            if str(item.get("id") or item.get("email")) == student_id
+        ),
+        None,
+    )
+    if not student:
+        raise HTTPException(status_code=404, detail="Student profile not found")
+    return _student_portal_payload(school, student, db)
 
 
 @router.get("/auth/google/start")
@@ -136,6 +249,7 @@ def get_school(school_id: int, db: Session = Depends(get_db)):
         "setup": setup,
         "timetable": school.timetable or [],
         "draft_timetable": setup.get("draftTimetable"),
+        "online_publication": setup.get("onlinePublication"),
     }
 
 
@@ -148,7 +262,10 @@ def update_setup(school_id: int, payload: SchoolUpdate, db: Session = Depends(ge
         school.name = payload.name
     if payload.academic_year is not None:
         school.academic_year = payload.academic_year
-    school.setup = payload.setup
+    setup = dict(payload.setup)
+    school.setup = setup
+    if setup.get("deliveryMode") == "online" and not setup.get("students"):
+        _ensure_demo_student(school)
     db.commit()
     db.refresh(school)
     return {"id": school.id, "name": school.name, "academic_year": school.academic_year, "setup": school.setup}
@@ -179,7 +296,13 @@ def get_timetable(school_id: int, db: Session = Depends(get_db)):
     if not school:
         raise HTTPException(status_code=404, detail="School not found")
     setup = school.setup or {}
-    return {"entries": school.timetable or [], "draft": setup.get("draftTimetable")}
+    publication = setup.get("onlinePublication")
+    return {
+        "entries": enrich_entries(school.timetable or [], publication),
+        "draft": setup.get("draftTimetable"),
+        "delivery_mode": setup.get("deliveryMode", "physical"),
+        "online_publication": publication,
+    }
 
 
 @router.post("/schools/{school_id}/timetable/save-draft")
@@ -196,6 +319,12 @@ def save_draft_timetable(school_id: int, db: Session = Depends(get_db)):
     if not validation["ok"]:
         raise HTTPException(status_code=409, detail=validation["errors"])
     school.timetable = entries
+    publication = setup.get("onlinePublication") or {}
+    if publication.get("status") == "published":
+        setup["onlinePublication"] = {
+            **publication,
+            "status": "needs_republish",
+        }
     setup["savedTimetableMeta"] = {
         "source": "draft",
         "entries": len(entries),
@@ -222,6 +351,12 @@ def move_timetable_slot(school_id: int, payload: dict, db: Session = Depends(get
     if not school:
         raise HTTPException(status_code=404, detail="School not found")
     source = payload.get("source", "draft")
+    publication = (school.setup or {}).get("onlinePublication") or {}
+    if source == "current" and publication.get("status") == "published":
+        raise HTTPException(
+            status_code=409,
+            detail="Published online timetables are locked. Create a revision before moving periods.",
+        )
     entries = _entries_for_source(school, source)
     if not entries:
         raise HTTPException(status_code=400, detail="No timetable entries are available to edit.")
@@ -240,6 +375,79 @@ def move_timetable_slot(school_id: int, payload: dict, db: Session = Depends(get
         school.setup = setup
     db.commit()
     return {"ok": True, "entries": result["entries"], "source": source}
+
+
+@router.post("/schools/{school_id}/timetable/create-revision")
+def create_timetable_revision(school_id: int, db: Session = Depends(get_db)):
+    school = db.get(School, school_id)
+    if not school:
+        raise HTTPException(status_code=404, detail="School not found")
+    if not school.timetable:
+        raise HTTPException(status_code=400, detail="Save a timetable before creating a revision.")
+    setup = dict(school.setup or {})
+    draft = {
+        "status": "REVISION",
+        "mode": "draft",
+        "source": "current",
+        "entries": [dict(entry) for entry in school.timetable],
+    }
+    setup["draftTimetable"] = draft
+    school.setup = setup
+    db.commit()
+    return draft
+
+
+@router.post("/schools/{school_id}/timetable/publish-online")
+def publish_online(
+    school_id: int,
+    payload: OnlinePublishRequest,
+    db: Session = Depends(get_db),
+):
+    school = db.get(School, school_id)
+    if not school:
+        raise HTTPException(status_code=404, detail="School not found")
+    try:
+        publication = publish_online_timetable(school, force=payload.force)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    db.commit()
+    db.refresh(school)
+    return {
+        "status": publication["status"],
+        "publication": publication,
+        "entries": enrich_entries(school.timetable or [], publication),
+    }
+
+
+@router.get("/schools/{school_id}/notifications/preview")
+def preview_online_notifications(school_id: int, db: Session = Depends(get_db)):
+    school = db.get(School, school_id)
+    if not school:
+        raise HTTPException(status_code=404, detail="School not found")
+    jobs = build_reminder_jobs(school)
+    return {"jobs": jobs, "count": len(jobs), "simulated": True}
+
+
+@router.post("/schools/{school_id}/notifications/dispatch")
+def dispatch_online_notifications(
+    school_id: int,
+    payload: ReminderDispatchRequest,
+    db: Session = Depends(get_db),
+):
+    school = db.get(School, school_id)
+    if not school:
+        raise HTTPException(status_code=404, detail="School not found")
+    jobs = build_reminder_jobs(school)[: payload.limit]
+    results = [dispatch_reminder(job, dry_run=payload.dry_run) for job in jobs]
+    setup = dict(school.setup or {})
+    setup["notificationLog"] = {
+        "dispatchedAt": datetime.utcnow().isoformat(),
+        "dryRun": payload.dry_run,
+        "count": len(results),
+    }
+    school.setup = setup
+    db.commit()
+    return {"results": results, "count": len(results), "dry_run": payload.dry_run}
 
 
 @router.get("/schools/{school_id}/absences")
@@ -557,3 +765,88 @@ def _with_absence_summary(plan: dict) -> dict:
         "needsAttention": max(0, len(items) - covered),
     }
     return plan
+
+
+def _student_portal_payload(school: School, student: dict, db: Session) -> dict:
+    setup = school.setup or {}
+    publication = setup.get("onlinePublication") or {}
+    class_name = student.get("className", "")
+    entries = [
+        entry
+        for entry in enrich_entries(school.timetable or [], publication)
+        if entry.get("className") == class_name
+    ]
+    settings = setup.get("onlineSettings") or {}
+    period_times = settings.get("periodTimes") or default_period_times(
+        int(setup.get("periods") or 6)
+    )
+    today = date_cls.today().isoformat()
+    substitutions = (
+        db.query(Absence)
+        .filter(Absence.school_id == school.id, Absence.date == today)
+        .order_by(Absence.id.asc())
+        .first()
+    )
+    overrides = [
+        item
+        for item in ((substitutions.substitutions if substitutions else None) or [])
+        if item.get("className") == class_name
+    ]
+    return {
+        "student": {
+            "id": str(student.get("id") or student.get("email")),
+            "name": student.get("name", "Student"),
+            "email": student.get("email", ""),
+            "className": class_name,
+        },
+        "school": {
+            "id": school.id,
+            "name": school.name,
+            "academicYear": school.academic_year,
+        },
+        "deliveryMode": setup.get("deliveryMode", "physical"),
+        "publication": {
+            "status": publication.get("status", "not_published"),
+            "publishedAt": publication.get("publishedAt"),
+            "simulated": publication.get("simulated", False),
+        },
+        "periodTimes": period_times,
+        "reminderMinutes": int(settings.get("reminderMinutes") or 10),
+        "entries": entries,
+        "today": date_cls.today().strftime("%A"),
+        "substitutions": overrides,
+    }
+
+
+def _ensure_demo_student(school: School) -> dict:
+    setup = dict(school.setup or {})
+    existing = next(
+        (
+            item
+            for item in setup.get("students") or []
+            if (item.get("email") or "").lower() == "riya@schedulo.school"
+        ),
+        None,
+    )
+    if existing:
+        return existing
+
+    first_entry = next(iter(school.timetable or []), {})
+    class_name = first_entry.get("className", "")
+    if not class_name:
+        first_class = next(iter(setup.get("classes") or []), "Class 6")
+        first_section = next(iter((setup.get("sections") or {}).get(first_class) or ["A"]), "A")
+        class_name = f"{first_class} {first_section}"
+    student = {
+        "id": "student_001",
+        "name": "Riya Kapoor",
+        "email": "riya@schedulo.school",
+        "className": class_name,
+        "accessCode": "2468",
+    }
+    settings = dict(setup.get("onlineSettings") or {})
+    settings.setdefault("schoolEmailDomain", "schedulo.school")
+    setup["onlineSettings"] = settings
+    setup["students"] = [*(setup.get("students") or []), student]
+    school.setup = setup
+    return student

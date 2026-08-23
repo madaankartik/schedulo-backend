@@ -50,3 +50,17 @@ class SignupRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: str = Field(min_length=3, max_length=320)
     password: str = Field(min_length=1, max_length=200)
+
+
+class StudentLoginRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+    access_code: str = Field(min_length=4, max_length=40)
+
+
+class OnlinePublishRequest(BaseModel):
+    force: bool = False
+
+
+class ReminderDispatchRequest(BaseModel):
+    dry_run: bool = True
+    limit: int = Field(default=10, ge=1, le=100)
