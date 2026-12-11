@@ -1,6 +1,11 @@
+import os
 import sys
+import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+# Tests always run against their own throwaway database, never a real one.
+_database = Path(tempfile.mkdtemp(prefix="schedulo-tests-")) / "test.db"
+os.environ["DATABASE_URL"] = f"sqlite:///{_database}"
+os.environ.setdefault("SCHEDULO_POLISH_SECONDS", "2")

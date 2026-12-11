@@ -1,6 +1,6 @@
 import os
 import secrets
-from datetime import date as date_cls, datetime
+from datetime import date as date_cls, datetime, timedelta
 from urllib.parse import urlencode
 
 import httpx
@@ -25,7 +25,6 @@ from app.schemas import (
     OnlinePublishRequest,
     OrganizationCreate,
     ReminderDispatchRequest,
-    SchoolCreate,
     SchoolUpdate,
     SignupRequest,
     StudentLoginRequest,
@@ -37,9 +36,44 @@ from app.services.online import (
     enrich_entries,
     publish_online_timetable,
 )
-from app.solver.scheduler import generate_timetable, move_timetable_entry, validate_timetable_entries
+from app.solver.diagnostics import diagnose_setup
+from app.solver.scheduler import (
+    generate_timetable,
+    longest_run,
+    move_timetable_entry,
+    teacher_limits,
+    validate_timetable_entries,
+)
 
 router = APIRouter(prefix="/api/v1")
+
+
+# Fields the server writes itself. A browser save never replaces them, so a stale
+# tab cannot undo a publish, a new draft or the reminder log.
+SERVER_OWNED_SETUP_KEYS = (
+    "draftTimetable",
+    "onlinePublication",
+    "savedTimetableMeta",
+    "notificationLog",
+    "sentReminderKeys",
+)
+
+
+def owned_school(
+    school_id: int,
+    db: Session = Depends(get_db),
+    user_id: str = Depends(current_user),
+) -> School:
+    """The school in the URL, but only for the signed-in account that owns it."""
+    school = db.get(School, school_id)
+    organization = (
+        db.query(Organization)
+        .filter(Organization.school_id == school_id, Organization.owner_id == user_id)
+        .first()
+    )
+    if not school or not organization:
+        raise HTTPException(status_code=404, detail="School not found")
+    return school
 
 
 def _user_response(user: User, token: str) -> dict:
@@ -98,38 +132,6 @@ def student_login(payload: StudentLoginRequest, db: Session = Depends(get_db)):
                     "className": student.get("className", ""),
                 },
             }
-    if email == "riya@schedulo.school" and secrets.compare_digest(
-        payload.access_code, "2468"
-    ):
-        school = next(
-            (
-                item
-                for item in reversed(db.query(School).order_by(School.id.asc()).all())
-                if (item.setup or {}).get("deliveryMode") == "online"
-                and item.timetable
-            ),
-            None,
-        )
-        if school:
-            student = _ensure_demo_student(school)
-            db.commit()
-            token = create_role_token(
-                f"student:{school.id}:{student['id']}",
-                "student",
-                school_id=school.id,
-                profile_id=student["id"],
-            )
-            return {
-                "access_token": token,
-                "token_type": "bearer",
-                "role": "student",
-                "student": {
-                    "id": student["id"],
-                    "name": student["name"],
-                    "email": student["email"],
-                    "className": student["className"],
-                },
-            }
     raise HTTPException(status_code=401, detail="Invalid school email or access code")
 
 
@@ -162,12 +164,18 @@ def student_me(claims: dict = Depends(current_claims), db: Session = Depends(get
     return _student_portal_payload(school, student, db)
 
 
+def frontend_home() -> str:
+    """Where Google sign-in returns to. FRONTEND_ORIGIN may list several
+    comma-separated sites (for example www and non-www); the first one is home."""
+    origins = [o.strip().rstrip("/") for o in os.getenv("FRONTEND_ORIGIN", "http://localhost:5173").split(",") if o.strip()]
+    return origins[0] if origins else "http://localhost:5173"
+
+
 @router.get("/auth/google/start")
 def google_start():
     client_id = os.getenv("GOOGLE_CLIENT_ID")
     if not client_id:
         raise HTTPException(status_code=503, detail="Google OAuth is not configured")
-    frontend_origin = os.getenv("FRONTEND_ORIGIN", "http://localhost:5173")
     callback = f"{os.getenv('API_PUBLIC_URL', 'http://localhost:8000')}/api/v1/auth/google/callback"
     query = urlencode({"client_id": client_id, "redirect_uri": callback, "response_type": "code", "scope": "openid email profile", "access_type": "offline", "prompt": "select_account"})
     return RedirectResponse(f"https://accounts.google.com/o/oauth2/v2/auth?{query}")
@@ -198,8 +206,7 @@ async def google_callback(code: str, db: Session = Depends(get_db)):
         db.add(user)
         db.commit()
         db.refresh(user)
-    frontend_origin = os.getenv("FRONTEND_ORIGIN", "http://localhost:5173")
-    return RedirectResponse(f"{frontend_origin}/?token={create_access_token(user.id)}")
+    return RedirectResponse(f"{frontend_home()}/?token={create_access_token(user.id)}")
 
 
 @router.post("/organizations")
@@ -227,20 +234,8 @@ def get_my_organization(db: Session = Depends(get_db), user_id: str = Depends(cu
     return {"id": organization.id, "name": organization.name, "type": organization.type, "school_id": organization.school_id, "academic_year": school.academic_year if school else ""}
 
 
-@router.post("/schools")
-def create_school(payload: SchoolCreate, db: Session = Depends(get_db)):
-    school = School(name=payload.name, academic_year=payload.academic_year, setup={}, timetable=[])
-    db.add(school)
-    db.commit()
-    db.refresh(school)
-    return {"id": school.id, "name": school.name, "academic_year": school.academic_year, "setup": school.setup, "timetable": school.timetable}
-
-
 @router.get("/schools/{school_id}")
-def get_school(school_id: int, db: Session = Depends(get_db)):
-    school = db.get(School, school_id)
-    if not school:
-        raise HTTPException(status_code=404, detail="School not found")
+def get_school(school_id: int, db: Session = Depends(get_db), school: School = Depends(owned_school)):
     setup = school.setup or {}
     return {
         "id": school.id,
@@ -254,15 +249,18 @@ def get_school(school_id: int, db: Session = Depends(get_db)):
 
 
 @router.put("/schools/{school_id}/setup")
-def update_setup(school_id: int, payload: SchoolUpdate, db: Session = Depends(get_db)):
-    school = db.get(School, school_id)
-    if not school:
-        raise HTTPException(status_code=404, detail="School not found")
+def update_setup(school_id: int, payload: SchoolUpdate, db: Session = Depends(get_db), school: School = Depends(owned_school)):
     if payload.name is not None:
         school.name = payload.name
     if payload.academic_year is not None:
         school.academic_year = payload.academic_year
     setup = dict(payload.setup)
+    existing = school.setup or {}
+    for key in SERVER_OWNED_SETUP_KEYS:
+        if key in existing:
+            setup[key] = existing[key]
+        else:
+            setup.pop(key, None)
     school.setup = setup
     if setup.get("deliveryMode") == "online" and not setup.get("students"):
         _ensure_demo_student(school)
@@ -272,12 +270,9 @@ def update_setup(school_id: int, payload: SchoolUpdate, db: Session = Depends(ge
 
 
 @router.post("/schools/{school_id}/generate")
-def generate_school_timetable(school_id: int, db: Session = Depends(get_db)):
-    school = db.get(School, school_id)
-    if not school:
-        raise HTTPException(status_code=404, detail="School not found")
+def generate_school_timetable(school_id: int, db: Session = Depends(get_db), school: School = Depends(owned_school)):
     result = generate_timetable(school.setup or {})
-    if result["status"] != "INFEASIBLE":
+    if result["entries"]:
         result = {
             **result,
             "mode": "draft",
@@ -290,11 +285,15 @@ def generate_school_timetable(school_id: int, db: Session = Depends(get_db)):
     return result
 
 
+@router.post("/schools/{school_id}/preflight")
+def preflight_school(school_id: int, school: School = Depends(owned_school)):
+    """Fast checks that are certain to block generation, with a suggested fix for each."""
+    issues = diagnose_setup(school.setup or {})
+    return {"ok": not issues, "issues": issues}
+
+
 @router.get("/schools/{school_id}/timetable")
-def get_timetable(school_id: int, db: Session = Depends(get_db)):
-    school = db.get(School, school_id)
-    if not school:
-        raise HTTPException(status_code=404, detail="School not found")
+def get_timetable(school_id: int, db: Session = Depends(get_db), school: School = Depends(owned_school)):
     setup = school.setup or {}
     publication = setup.get("onlinePublication")
     return {
@@ -306,10 +305,7 @@ def get_timetable(school_id: int, db: Session = Depends(get_db)):
 
 
 @router.post("/schools/{school_id}/timetable/save-draft")
-def save_draft_timetable(school_id: int, db: Session = Depends(get_db)):
-    school = db.get(School, school_id)
-    if not school:
-        raise HTTPException(status_code=404, detail="School not found")
+def save_draft_timetable(school_id: int, db: Session = Depends(get_db), school: School = Depends(owned_school)):
     setup = dict(school.setup or {})
     draft = setup.get("draftTimetable") or {}
     entries = draft.get("entries") or []
@@ -330,26 +326,22 @@ def save_draft_timetable(school_id: int, db: Session = Depends(get_db)):
         "entries": len(entries),
         "status": draft.get("status", "SAVED"),
     }
+    draft = {**draft, "status": "SAVED", "savedAsCurrent": True}
+    setup["draftTimetable"] = draft
     school.setup = setup
     db.commit()
     return {"status": "SAVED", "entries": school.timetable, "draft": draft}
 
 
 @router.post("/schools/{school_id}/timetable/validate")
-def validate_timetable(school_id: int, payload: dict, db: Session = Depends(get_db)):
-    school = db.get(School, school_id)
-    if not school:
-        raise HTTPException(status_code=404, detail="School not found")
+def validate_timetable(school_id: int, payload: dict, db: Session = Depends(get_db), school: School = Depends(owned_school)):
     source = payload.get("source", "current")
     entries = _entries_for_source(school, source)
     return validate_timetable_entries(entries, school.setup or {})
 
 
 @router.patch("/schools/{school_id}/timetable/move")
-def move_timetable_slot(school_id: int, payload: dict, db: Session = Depends(get_db)):
-    school = db.get(School, school_id)
-    if not school:
-        raise HTTPException(status_code=404, detail="School not found")
+def move_timetable_slot(school_id: int, payload: dict, db: Session = Depends(get_db), school: School = Depends(owned_school)):
     source = payload.get("source", "draft")
     publication = (school.setup or {}).get("onlinePublication") or {}
     if source == "current" and publication.get("status") == "published":
@@ -378,10 +370,7 @@ def move_timetable_slot(school_id: int, payload: dict, db: Session = Depends(get
 
 
 @router.post("/schools/{school_id}/timetable/create-revision")
-def create_timetable_revision(school_id: int, db: Session = Depends(get_db)):
-    school = db.get(School, school_id)
-    if not school:
-        raise HTTPException(status_code=404, detail="School not found")
+def create_timetable_revision(school_id: int, db: Session = Depends(get_db), school: School = Depends(owned_school)):
     if not school.timetable:
         raise HTTPException(status_code=400, detail="Save a timetable before creating a revision.")
     setup = dict(school.setup or {})
@@ -402,10 +391,8 @@ def publish_online(
     school_id: int,
     payload: OnlinePublishRequest,
     db: Session = Depends(get_db),
+    school: School = Depends(owned_school),
 ):
-    school = db.get(School, school_id)
-    if not school:
-        raise HTTPException(status_code=404, detail="School not found")
     try:
         publication = publish_online_timetable(school, force=payload.force)
     except ValueError as exc:
@@ -420,10 +407,7 @@ def publish_online(
 
 
 @router.get("/schools/{school_id}/notifications/preview")
-def preview_online_notifications(school_id: int, db: Session = Depends(get_db)):
-    school = db.get(School, school_id)
-    if not school:
-        raise HTTPException(status_code=404, detail="School not found")
+def preview_online_notifications(school_id: int, db: Session = Depends(get_db), school: School = Depends(owned_school)):
     jobs = build_reminder_jobs(school)
     return {"jobs": jobs, "count": len(jobs), "simulated": True}
 
@@ -433,10 +417,8 @@ def dispatch_online_notifications(
     school_id: int,
     payload: ReminderDispatchRequest,
     db: Session = Depends(get_db),
+    school: School = Depends(owned_school),
 ):
-    school = db.get(School, school_id)
-    if not school:
-        raise HTTPException(status_code=404, detail="School not found")
     jobs = build_reminder_jobs(school)[: payload.limit]
     results = [dispatch_reminder(job, dry_run=payload.dry_run) for job in jobs]
     setup = dict(school.setup or {})
@@ -451,92 +433,105 @@ def dispatch_online_notifications(
 
 
 @router.get("/schools/{school_id}/absences")
-def get_absence_plan(school_id: int, date: str, db: Session = Depends(get_db)):
-    school = db.get(School, school_id)
-    if not school:
-        raise HTTPException(status_code=404, detail="School not found")
+def get_absence_plan(school_id: int, date: str, db: Session = Depends(get_db), school: School = Depends(owned_school)):
     day = _day_name(date)
-    saved_rows = (
-        db.query(Absence)
-        .filter(Absence.school_id == school_id, Absence.date == date)
-        .order_by(Absence.id.asc())
-        .all()
-    )
-    if not saved_rows:
+    saved = _saved_plans(db, school_id).get(date)
+    if not saved:
         return _empty_absence_plan(date, day)
-
-    items = saved_rows[0].substitutions or []
-    absences = [
-        {"teacher": row.teacher, "reason": row.reason or ""}
-        for row in saved_rows
-        if row.teacher
-    ]
+    items = saved["items"]
+    absences = saved["absences"]
     if not items and absences:
-        items = _build_absence_plan(school, AbsencePreview(date=date, absences=absences))[
-            "items"
-        ]
-    return _with_absence_summary(
-        {
-            "date": date,
-            "day": day,
-            "absences": absences,
-            "items": items,
-            "saved": True,
-        }
-    )
+        items = _build_absence_plan(
+            school,
+            AbsencePreview(date=date, absences=absences),
+            history=_cover_history(db, school_id, date),
+        )["items"]
+    return _with_absence_summary({"date": date, "day": day, "absences": absences, "items": items, "saved": True})
 
 
 @router.post("/schools/{school_id}/absences/preview")
-def preview_absence_plan(school_id: int, payload: AbsencePreview, db: Session = Depends(get_db)):
-    school = db.get(School, school_id)
-    if not school:
-        raise HTTPException(status_code=404, detail="School not found")
-    return _build_absence_plan(school, payload)
+def preview_absence_plan(school_id: int, payload: AbsencePreview, db: Session = Depends(get_db), school: School = Depends(owned_school)):
+    return _build_absence_plan(school, payload, history=_cover_history(db, school_id, payload.date))
 
 
 @router.post("/schools/{school_id}/absences")
-def save_absence_plan(school_id: int, payload: AbsenceCreate, db: Session = Depends(get_db)):
-    school = db.get(School, school_id)
-    if not school:
-        raise HTTPException(status_code=404, detail="School not found")
-    plan = _build_absence_plan(school, payload)
-    incoming_substitutions = payload.substitutions or []
-    if incoming_substitutions:
-        incoming_by_key = {
-            _coverage_key(item): item for item in incoming_substitutions if _coverage_key(item)
-        }
-        for item in plan["items"]:
-            incoming = incoming_by_key.get(_coverage_key(item))
-            if not incoming:
-                continue
-            substitute = (incoming.get("substitute") or "").strip()
-            item["substitute"] = substitute
-            item["status"] = "covered" if substitute else "needs_attention"
-            item["reason"] = (
-                incoming.get("reason")
-                or item.get("reason")
-                or ("Manually selected" if substitute else "No substitute selected")
-            )
-        plan = _with_absence_summary(plan)
+def save_absence_plan(school_id: int, payload: AbsenceCreate, db: Session = Depends(get_db), school: School = Depends(owned_school)):
+    plan = _build_absence_plan(school, payload, history=_cover_history(db, school_id, payload.date))
+    incoming_by_key = {
+        _coverage_key(item): item for item in payload.substitutions or [] if _coverage_key(item)
+    }
+    for item in plan["items"]:
+        incoming = incoming_by_key.get(_coverage_key(item))
+        if incoming:
+            _apply_choice(item, incoming)
+    plan = _with_absence_summary(plan)
 
-    (
-        db.query(Absence)
-        .filter(Absence.school_id == school_id, Absence.date == payload.date)
-        .delete(synchronize_session=False)
-    )
-    for absence in plan["absences"]:
-        db.add(
-            Absence(
-                school_id=school_id,
-                date=payload.date,
-                teacher=absence["teacher"],
-                reason=absence.get("reason", ""),
-                substitutions=plan["items"],
-            )
-        )
+    errors = _substitution_errors(school, plan)
+    if errors:
+        raise HTTPException(status_code=409, detail=errors)
+    _store_plan(db, school_id, plan)
+
+    # A leave of several days: every later school day gets its own automatic plan.
+    also_saved = []
+    if payload.until:
+        try:
+            current = date_cls.fromisoformat(payload.date)
+            last = date_cls.fromisoformat(payload.until)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Dates must use YYYY-MM-DD format") from exc
+        if (last - current).days > 31:
+            raise HTTPException(status_code=422, detail="A leave can cover at most 31 days at a time.")
+        while current < last:
+            current += timedelta(days=1)
+            later = AbsencePreview(date=current.isoformat(), absences=payload.absences, teacher=payload.teacher, reason=payload.reason)
+            db.flush()
+            later_plan = _build_absence_plan(school, later, history=_cover_history(db, school_id, later.date))
+            if later_plan["items"]:
+                _store_plan(db, school_id, later_plan)
+                also_saved.append({"date": later.date, "day": later_plan["day"], "summary": later_plan["summary"]})
     db.commit()
     plan["saved"] = True
+    plan["alsoSaved"] = also_saved
     return plan
+
+
+@router.get("/schools/{school_id}/cover-log")
+def cover_log(school_id: int, days: int = 30, db: Session = Depends(get_db), school: School = Depends(owned_school)):
+    """Who covered how much in the last `days` days, and how lessons were covered."""
+    days = max(1, min(days, 366))
+    today = date_cls.today()
+    start = today - timedelta(days=days - 1)
+    totals = {"affected": 0, "taught": 0, "supervised": 0, "arranged": 0, "uncovered": 0}
+    teachers: dict[str, dict] = {}
+    absent: dict[str, int] = {}
+    plan_days = 0
+    for date_text, saved in _saved_plans(db, school_id).items():
+        try:
+            when = date_cls.fromisoformat(date_text)
+        except ValueError:
+            continue
+        if not start <= when <= today + timedelta(days=31):
+            continue
+        plan_days += 1
+        for absence in saved["absences"]:
+            absent[absence["teacher"]] = absent.get(absence["teacher"], 0) + 1
+        for item in saved["items"]:
+            kind = _cover_type(item)
+            totals["affected"] += 1
+            totals[{"taught": "taught", "supervised": "supervised", "arranged": "arranged"}.get(kind, "uncovered")] += 1
+            substitute = (item.get("substitute") or "").strip()
+            if substitute:
+                row = teachers.setdefault(substitute, {"teacher": substitute, "covers": 0, "taught": 0, "supervised": 0})
+                row["covers"] += 1
+                row["taught" if kind == "taught" else "supervised"] += 1
+    saved_periods = totals["taught"] + totals["supervised"] + totals["arranged"]
+    return {
+        "days": days,
+        "planDays": plan_days,
+        "totals": {**totals, "kept": saved_periods},
+        "teachers": sorted(teachers.values(), key=lambda row: (-row["covers"], row["teacher"])),
+        "absent": sorted(({"teacher": name, "days": count} for name, count in absent.items()), key=lambda row: (-row["days"], row["teacher"])),
+    }
 
 
 def _entries_for_source(school: School, source: str) -> list[dict]:
@@ -572,17 +567,17 @@ def _empty_absence_plan(date: str, day: str) -> dict:
 
 def _normalise_absences(payload: AbsencePreview) -> list[dict]:
     rows = [
-        {"teacher": item.teacher.strip(), "reason": item.reason.strip()}
+        {
+            "teacher": item.teacher.strip(),
+            "reason": item.reason.strip(),
+            "fromPeriod": item.fromPeriod,
+            "toPeriod": item.toPeriod,
+        }
         for item in payload.absences
         if item.teacher.strip()
     ]
     if payload.teacher and payload.teacher.strip():
-        rows.append(
-            {
-                "teacher": payload.teacher.strip(),
-                "reason": payload.reason.strip(),
-            }
-        )
+        rows.append({"teacher": payload.teacher.strip(), "reason": payload.reason.strip(), "fromPeriod": None, "toPeriod": None})
     seen = set()
     normalised = []
     for row in rows:
@@ -592,6 +587,126 @@ def _normalise_absences(payload: AbsencePreview) -> list[dict]:
         seen.add(key)
         normalised.append(row)
     return normalised
+
+
+def _is_away(absence: dict, period: int) -> bool:
+    start = absence.get("fromPeriod") or 1
+    end = absence.get("toPeriod") or 99
+    return start <= period <= end
+
+
+def _saved_plans(db: Session, school_id: int) -> dict[str, dict]:
+    """Saved plans by date. Each date's plan is stored once per absent teacher."""
+    plans: dict[str, dict] = {}
+    rows = db.query(Absence).filter(Absence.school_id == school_id).order_by(Absence.id.asc()).all()
+    for row in rows:
+        plan = plans.setdefault(row.date, {"items": None, "absences": []})
+        stored = row.substitutions or []
+        if isinstance(stored, dict):
+            items = stored.get("items") or []
+            details = {item["teacher"]: item for item in stored.get("absences") or [] if item.get("teacher")}
+        else:
+            items, details = stored, {}
+        if plan["items"] is None:
+            plan["items"] = items
+        if row.teacher:
+            detail = details.get(row.teacher, {})
+            plan["absences"].append(
+                {
+                    "teacher": row.teacher,
+                    "reason": row.reason or "",
+                    "fromPeriod": detail.get("fromPeriod"),
+                    "toPeriod": detail.get("toPeriod"),
+                }
+            )
+    for plan in plans.values():
+        plan["items"] = plan["items"] or []
+    return plans
+
+
+def _store_plan(db: Session, school_id: int, plan: dict) -> None:
+    db.query(Absence).filter(Absence.school_id == school_id, Absence.date == plan["date"]).delete(synchronize_session=False)
+    stored = {"items": plan["items"], "absences": plan["absences"]}
+    for absence in plan["absences"]:
+        db.add(
+            Absence(
+                school_id=school_id,
+                date=plan["date"],
+                teacher=absence["teacher"],
+                reason=absence.get("reason", ""),
+                substitutions=stored,
+            )
+        )
+
+
+def _cover_history(db: Session, school_id: int, date_text: str) -> dict[str, dict]:
+    """Covers each teacher has already done this week and in the last 30 days."""
+    try:
+        day = date_cls.fromisoformat(date_text)
+    except ValueError:
+        return {}
+    week_start = day - timedelta(days=day.weekday())
+    history: dict[str, dict] = {}
+    for other_text, saved in _saved_plans(db, school_id).items():
+        if other_text == date_text:
+            continue
+        try:
+            other = date_cls.fromisoformat(other_text)
+        except ValueError:
+            continue
+        if abs((day - other).days) > 30:
+            continue
+        for item in saved["items"]:
+            substitute = (item.get("substitute") or "").strip()
+            if not substitute:
+                continue
+            row = history.setdefault(substitute, {"week": 0, "month": 0})
+            row["month"] += 1
+            if week_start <= other < week_start + timedelta(days=7):
+                row["week"] += 1
+    return history
+
+
+ARRANGEMENT_LABELS = {
+    "library": "Library period",
+    "self_study": "Supervised self-study",
+    "combine": "Combined with another section",
+}
+
+
+def _cover_type(item: dict) -> str:
+    if (item.get("substitute") or "").strip():
+        return "taught" if item.get("coverType") == "taught" else "supervised"
+    if (item.get("arrangement") or {}).get("type") in ARRANGEMENT_LABELS:
+        return "arranged"
+    return "none"
+
+
+def _apply_choice(item: dict, incoming: dict) -> None:
+    """Apply what the coordinator picked for one period: a teacher, an arrangement, or nothing."""
+    substitute = (incoming.get("substitute") or "").strip()
+    arrangement = incoming.get("arrangement") or {}
+    item["substitute"] = substitute
+    item["arrangement"] = None
+    if substitute:
+        candidate = next((c for c in item.get("candidates", []) if c["teacher"] == substitute), None)
+        item["coverType"] = "taught" if candidate and candidate.get("kind") == "subject" else "supervised"
+        item["overLimit"] = bool(candidate and candidate.get("overLimit"))
+        item["reason"] = candidate["reason"] if candidate else "Manually selected"
+        item["status"] = "covered"
+    elif arrangement.get("type") in ARRANGEMENT_LABELS:
+        kind = arrangement["type"]
+        other = (arrangement.get("with") or "").strip()
+        item["arrangement"] = {"type": kind, "with": other} if kind == "combine" else {"type": kind}
+        item["coverType"] = "arranged"
+        item["overLimit"] = False
+        item["reason"] = f"Combined with {other}" if kind == "combine" else ARRANGEMENT_LABELS[kind]
+        item["status"] = "covered"
+    else:
+        item["coverType"] = "none"
+        item["overLimit"] = False
+        item["reason"] = "No cover chosen"
+        item["status"] = "needs_attention"
 
 
 def _teacher_names(school: School) -> list[str]:
@@ -631,137 +746,218 @@ def _coverage_key(item: dict) -> tuple | None:
     return day, period, class_name, subject, absent_teacher
 
 
-def _candidate_reason(teaches_subject: bool, teaches_class: bool, daily_load: int) -> str:
-    reasons = []
-    if teaches_subject:
-        reasons.append("teaches this subject")
-    if teaches_class:
-        reasons.append("knows this class")
-    reasons.append(f"{daily_load} base periods that day")
-    return ", ".join(reasons)
-
-
 def _rank_candidates(
     school: School,
     target_day: str,
     affected_entry: dict,
-    absent_names: set[str],
-    planned_busy: dict[int, set[str]],
-    planned_sub_loads: dict[str, int],
+    absences: list[dict],
+    planned: dict[str, set[int]],
+    history: dict[str, dict],
 ) -> list[dict]:
-    period = affected_entry.get("period")
+    """Free teachers for one period, best first, with the reason a coordinator would give."""
+    period = int(affected_entry.get("period") or 0)
     timetable = school.timetable or []
-    busy = {
-        item.get("teacher")
-        for item in timetable
-        if item.get("day") == target_day and item.get("period") == period and item.get("teacher")
-    }
-    busy |= planned_busy.get(period, set())
+    setup = school.setup or {}
+    limits = teacher_limits(setup)
+    away = {item["teacher"]: item for item in absences}
+    own_periods: dict[str, set[int]] = {}
+    day_length = 0
+    for item in timetable:
+        if item.get("day") != target_day:
+            continue
+        day_length = max(day_length, int(item.get("period") or 0))
+        if item.get("teacher"):
+            own_periods.setdefault(item["teacher"], set()).add(int(item.get("period") or 0))
+
     candidates = []
     for teacher in _teacher_names(school):
-        if teacher in absent_names or teacher in busy:
+        if teacher in away and _is_away(away[teacher], period):
             continue
-        teacher_rows = _teacher_assignments(school, teacher)
-        teaches_subject = any(
-            row.get("subject") == affected_entry.get("subject") for row in teacher_rows
-        )
-        teaches_class = any(
-            row.get("className") == affected_entry.get("className") for row in teacher_rows
-        )
-        daily_load = sum(
-            1
-            for item in timetable
-            if item.get("day") == target_day and item.get("teacher") == teacher
-        )
-        score = 20
-        if teaches_subject:
-            score += 70
+        base = own_periods.get(teacher, set())
+        covering = planned.get(teacher, set())
+        if period in base or period in covering:
+            continue
+        rows = _teacher_assignments(school, teacher)
+        teaches_subject = any(row.get("subject") == affected_entry.get("subject") for row in rows)
+        teaches_class = any(row.get("className") == affected_entry.get("className") for row in rows)
+        after = base | covering | {period}
+        run = longest_run(after)
+        past = history.get(teacher, {"week": 0, "month": 0})
+        week = past["week"] + len(covering)
+
+        over = []
+        if limits["maxPerDay"] and len(after) > limits["maxPerDay"]:
+            over.append(f"over the limit of {limits['maxPerDay']} lessons a day")
+        if limits["maxConsecutive"] and run > limits["maxConsecutive"]:
+            over.append(f"over the limit of {limits['maxConsecutive']} lessons in a row")
+        last_free = day_length > 0 and len(after) >= day_length
+
+        score = 20 + (70 if teaches_subject else 0) + (25 if teaches_class else 0)
+        score -= len(base) * 2
+        score -= week * 8 + min(past["month"], 10) * 2
+        if run > 3:
+            score -= 15
+        if last_free:
+            score -= 30
+        if over:
+            score -= 200
+
+        notes = ["teaches this subject" if teaches_subject else "supervision only"]
         if teaches_class:
-            score += 25
-        score -= daily_load * 2
-        score -= planned_sub_loads.get(teacher, 0) * 5
+            notes.append("knows this class")
+        notes.append(f"{len(after)} lessons that day with this one")
+        if week or past["month"]:
+            notes.append(f"{week} cover{'s' if week != 1 else ''} this week, {past['month'] + len(covering)} this month")
+        if last_free and not over:
+            notes.append("their last free period")
+        if run > 3 and not over:
+            notes.append(f"{run} lessons in a row")
+        notes.extend(over)
         candidates.append(
             {
                 "teacher": teacher,
                 "score": score,
-                "reason": _candidate_reason(teaches_subject, teaches_class, daily_load),
+                "kind": "subject" if teaches_subject else "supervise",
+                "overLimit": bool(over),
+                "lastFree": last_free,
+                "coversThisWeek": week,
+                "reason": ", ".join(notes),
             }
         )
     return sorted(candidates, key=lambda item: (-item["score"], item["teacher"]))
 
 
-def _build_absence_plan(school: School, payload: AbsencePreview) -> dict:
+def _combine_options(school: School, target_day: str, entry: dict, absences: list[dict]) -> list[dict]:
+    """Other sections of the same grade whose own teacher is present that period."""
+    classes = (school.setup or {}).get("classes") or []
+    grade = next(
+        (name for name in sorted(classes, key=len, reverse=True) if str(entry.get("className", "")).startswith(f"{name} ")),
+        None,
+    )
+    if not grade:
+        return []
+    period = int(entry.get("period") or 0)
+    away = {item["teacher"]: item for item in absences}
+    options = []
+    for other in school.timetable or []:
+        if other.get("day") != target_day or int(other.get("period") or 0) != period:
+            continue
+        section = other.get("className", "")
+        if section == entry.get("className") or not section.startswith(f"{grade} "):
+            continue
+        teacher = other.get("teacher") or ""
+        if teacher in away and _is_away(away[teacher], period):
+            continue
+        options.append({"section": section, "teacher": teacher, "subject": other.get("subject", "")})
+    return sorted(options, key=lambda option: (option["subject"] != entry.get("subject"), option["section"]))
+
+
+def _build_absence_plan(school: School, payload: AbsencePreview, history: dict | None = None) -> dict:
     day = _day_name(payload.date)
     absences = _normalise_absences(payload)
-    absent_names = {item["teacher"] for item in absences}
     if not absences:
         return _empty_absence_plan(payload.date, day)
+    history = history or {}
+    away = {item["teacher"]: item for item in absences}
 
     timetable = school.timetable or []
     affected_entries = [
         entry
         for entry in timetable
-        if entry.get("day") == day and entry.get("teacher") in absent_names
+        if entry.get("day") == day
+        and entry.get("teacher") in away
+        and _is_away(away[entry["teacher"]], int(entry.get("period") or 0))
     ]
-    affected_entries.sort(
-        key=lambda entry: (
-            int(entry.get("period") or 0),
-            entry.get("className", ""),
-            entry.get("subject", ""),
-        )
-    )
+    affected_entries.sort(key=lambda entry: (int(entry.get("period") or 0), entry.get("className", ""), entry.get("subject", "")))
 
-    planned_busy: dict[int, set[str]] = {}
-    planned_sub_loads: dict[str, int] = {}
+    planned: dict[str, set[int]] = {}
     items = []
     for entry in affected_entries:
         period = int(entry.get("period") or 0)
-        candidates = _rank_candidates(
-            school,
-            day,
-            entry,
-            absent_names,
-            planned_busy,
-            planned_sub_loads,
-        )
-        chosen = candidates[0] if candidates else None
+        candidates = _rank_candidates(school, day, entry, absences, planned, history)
+        # Only suggest someone automatically if it keeps them inside the school's limits.
+        chosen = next((candidate for candidate in candidates if not candidate["overLimit"]), None)
         substitute = chosen["teacher"] if chosen else ""
         if substitute:
-            planned_busy.setdefault(period, set()).add(substitute)
-            planned_sub_loads[substitute] = planned_sub_loads.get(substitute, 0) + 1
+            planned.setdefault(substitute, set()).add(period)
+        room = entry.get("room") if entry.get("room") not in ("", "—", None) else ""
         items.append(
             {
                 "day": entry.get("day"),
                 "period": period,
                 "className": entry.get("className"),
                 "subject": entry.get("subject"),
+                "room": room,
                 "absentTeacher": entry.get("teacher"),
                 "substitute": substitute,
+                "arrangement": None,
+                "coverType": ("taught" if chosen["kind"] == "subject" else "supervised") if chosen else "none",
+                "overLimit": False,
                 "status": "covered" if substitute else "needs_attention",
-                "reason": chosen["reason"] if chosen else "No free teacher found for this period",
-                "candidates": candidates[:6],
+                "reason": chosen["reason"]
+                if chosen
+                else (
+                    "Every free teacher would go over the school's limits"
+                    if candidates
+                    else "No teacher is free this period"
+                ),
+                "candidates": candidates[:12],
+                "combineOptions": _combine_options(school, day, entry, absences),
                 "sourceEntry": entry,
             }
         )
 
-    return _with_absence_summary(
-        {
-            "date": payload.date,
-            "day": day,
-            "absences": absences,
-            "items": items,
-            "saved": False,
-        }
-    )
+    plan = _with_absence_summary({"date": payload.date, "day": day, "absences": absences, "items": items, "saved": False})
+    if not any(entry.get("day") == day for entry in timetable):
+        plan["note"] = f"{day} is not a school day in the saved timetable."
+    return plan
+
+
+def _substitution_errors(school: School, plan: dict) -> list[str]:
+    """A substitute must be present, free in that period, and not covering twice."""
+    day = plan.get("day")
+    away = {item["teacher"]: item for item in plan.get("absences", [])}
+    teaching: dict[int, dict[str, str]] = {}
+    for entry in school.timetable or []:
+        if entry.get("day") == day and entry.get("teacher"):
+            teaching.setdefault(int(entry.get("period") or 0), {})[entry["teacher"]] = entry.get("className", "")
+    covering: dict[int, set[str]] = {}
+    errors = []
+    for item in plan.get("items", []):
+        period = int(item.get("period") or 0)
+        class_name = item.get("className") or "the class"
+        arrangement = item.get("arrangement") or {}
+        substitute = (item.get("substitute") or "").strip()
+        if not substitute:
+            if arrangement.get("type") == "combine":
+                other = arrangement.get("with") or ""
+                host = next((t for t, section in teaching.get(period, {}).items() if section == other), None)
+                if not other or host is None:
+                    errors.append(f"{other or 'That section'} has no lesson in P{period} to combine {class_name} with.")
+                elif host in away and _is_away(away[host], period):
+                    errors.append(f"{other}'s teacher {host} is also absent in P{period}, so {class_name} cannot join it.")
+            continue
+        if substitute in away and _is_away(away[substitute], period):
+            errors.append(f"{substitute} is marked absent on this date and cannot cover {class_name} in P{period}.")
+        elif substitute in teaching.get(period, {}):
+            errors.append(f"{substitute} is already teaching in P{period} and cannot cover {class_name}.")
+        elif substitute in covering.get(period, set()):
+            errors.append(f"{substitute} is already covering another class in P{period}.")
+        covering.setdefault(period, set()).add(substitute)
+    return errors
 
 
 def _with_absence_summary(plan: dict) -> dict:
     items = plan.get("items", [])
-    covered = sum(1 for item in items if item.get("status") == "covered")
+    kinds = [_cover_type(item) for item in items]
+    covered = sum(1 for kind in kinds if kind != "none")
     plan["summary"] = {
         "absentTeachers": len(plan.get("absences", [])),
         "totalAffected": len(items),
         "covered": covered,
+        "taught": kinds.count("taught"),
+        "supervised": kinds.count("supervised"),
+        "arranged": kinds.count("arranged"),
         "needsAttention": max(0, len(items) - covered),
     }
     return plan
@@ -781,17 +977,8 @@ def _student_portal_payload(school: School, student: dict, db: Session) -> dict:
         int(setup.get("periods") or 6)
     )
     today = date_cls.today().isoformat()
-    substitutions = (
-        db.query(Absence)
-        .filter(Absence.school_id == school.id, Absence.date == today)
-        .order_by(Absence.id.asc())
-        .first()
-    )
-    overrides = [
-        item
-        for item in ((substitutions.substitutions if substitutions else None) or [])
-        if item.get("className") == class_name
-    ]
+    today_plan = _saved_plans(db, school.id).get(today) or {"items": []}
+    overrides = [item for item in today_plan["items"] if item.get("className") == class_name]
     return {
         "student": {
             "id": str(student.get("id") or student.get("email")),

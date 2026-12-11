@@ -109,7 +109,7 @@ def test_due_reminders_are_dispatched_only_once(monkeypatch) -> None:
         "app.services.online.dispatch_reminder",
         lambda job, dry_run=False: {**job, "sent": True},
     )
-    now = datetime(2026, 8, 24, 8, 20)
+    now = datetime(2026, 11, 30, 8, 20)
 
     first = dispatch_due_reminders(school, now=now)
     second = dispatch_due_reminders(school, now=now)

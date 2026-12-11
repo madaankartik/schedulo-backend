@@ -73,7 +73,7 @@ def test_absence_plan_uses_saved_timetable_without_mutating_it() -> None:
     plan = _build_absence_plan(
         school,
         AbsencePreview(
-            date="2026-08-17",
+            date="2026-11-30",
             absences=[AbsenceTeacher(teacher="Aarav Sharma", reason="Leave")],
         ),
     )

@@ -28,6 +28,9 @@ class OrganizationCreate(BaseModel):
 class AbsenceTeacher(BaseModel):
     teacher: str = Field(min_length=1, max_length=200)
     reason: str = ""
+    # Leave both empty for a whole-day absence.
+    fromPeriod: int | None = Field(default=None, ge=1, le=20)
+    toPeriod: int | None = Field(default=None, ge=1, le=20)
 
 
 class AbsencePreview(BaseModel):
@@ -39,6 +42,8 @@ class AbsencePreview(BaseModel):
 
 class AbsenceCreate(AbsencePreview):
     substitutions: list[dict] = Field(default_factory=list)
+    # Last date of a multi-day leave. Later days get an automatic plan.
+    until: str | None = None
 
 
 class SignupRequest(BaseModel):
