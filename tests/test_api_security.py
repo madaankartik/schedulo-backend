@@ -175,3 +175,17 @@ def test_google_return_uses_first_site_when_several_are_allowed(monkeypatch):
     assert frontend_home() == "https://www.schedulo.in"
     monkeypatch.setenv("FRONTEND_ORIGIN", "https://schedulo.in/")
     assert frontend_home() == "https://schedulo.in"
+
+
+def test_brief_save_and_single_draft_copy() -> None:
+    owner = account()
+    base = f"/api/v1/schools/{owner['school_id']}"
+    reply = client.put(f"{base}/setup?brief=1", json={"setup": SETUP}, headers=owner["headers"])
+    assert reply.status_code == 200 and reply.json() == {"id": owner["school_id"], "saved": True}
+    assert client.get(base, headers=owner["headers"]).json()["setup"]["classes"] == SETUP["classes"]
+    assert client.post(f"{base}/generate", headers=owner["headers"]).status_code == 200
+    school = client.get(base, headers=owner["headers"]).json()
+    assert school["draft_timetable"]["entries"], "the draft still comes back once"
+    assert "draftTimetable" not in school["setup"], "and is not repeated inside setup"
+    # a normal save still returns the full setup, as before
+    assert "setup" in client.put(f"{base}/setup", json={"setup": SETUP}, headers=owner["headers"]).json()

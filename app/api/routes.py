@@ -241,7 +241,8 @@ def get_school(school_id: int, db: Session = Depends(get_db), school: School = D
         "id": school.id,
         "name": school.name,
         "academic_year": school.academic_year,
-        "setup": setup,
+        # The draft timetable is returned once, as draft_timetable, not twice.
+        "setup": {key: value for key, value in setup.items() if key != "draftTimetable"},
         "timetable": school.timetable or [],
         "draft_timetable": setup.get("draftTimetable"),
         "online_publication": setup.get("onlinePublication"),
@@ -249,7 +250,13 @@ def get_school(school_id: int, db: Session = Depends(get_db), school: School = D
 
 
 @router.put("/schools/{school_id}/setup")
-def update_setup(school_id: int, payload: SchoolUpdate, db: Session = Depends(get_db), school: School = Depends(owned_school)):
+def update_setup(
+    school_id: int,
+    payload: SchoolUpdate,
+    brief: bool = False,
+    db: Session = Depends(get_db),
+    school: School = Depends(owned_school),
+):
     if payload.name is not None:
         school.name = payload.name
     if payload.academic_year is not None:
@@ -265,6 +272,9 @@ def update_setup(school_id: int, payload: SchoolUpdate, db: Session = Depends(ge
     if setup.get("deliveryMode") == "online" and not setup.get("students"):
         _ensure_demo_student(school)
     db.commit()
+    if brief:
+        # Autosave only needs to know it worked; skip echoing the whole school back.
+        return {"id": school.id, "saved": True}
     db.refresh(school)
     return {"id": school.id, "name": school.name, "academic_year": school.academic_year, "setup": school.setup}
 
